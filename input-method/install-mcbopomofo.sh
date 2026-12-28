@@ -14,18 +14,13 @@ if ! command -v fcitx5 &>/dev/null; then
 fi
 
 echo "=== 1. 安裝編譯小麥注音所需的相依套件 ==="
+# 依小麥注音官方說明；執行時需要的函式庫會自動一起裝
+apt-get update
 apt-get install -y \
   fcitx5-modules-dev \
-  libfcitx5-qt-data \
-  libfcitx5-qt1 \
-  libfcitx5-qt6-1 \
   libfcitx5config-dev \
-  libfcitx5config6 \
   libfcitx5core-dev \
-  libfcitx5core7 \
-  libfcitx5gclient2 \
   libfcitx5utils-dev \
-  libfcitx5utils2 \
   g++ \
   pkg-config \
   cmake \

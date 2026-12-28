@@ -109,7 +109,8 @@ log "==> Reloading systemd user daemon..."
 systemctl --user daemon-reload
 
 log "==> Enabling and starting ${SERVICE_NAME}..."
-systemctl --user enable --now "${SERVICE_NAME}"
+systemctl --user enable "${SERVICE_NAME}"
+systemctl --user restart "${SERVICE_NAME}" # restart: apply the new unit when re-run
 
 log "==> Capturing diagnostics snapshot for debugging..."
 {
