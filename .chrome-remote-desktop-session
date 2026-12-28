@@ -1,11 +1,12 @@
 #!/bin/sh
 
-export USER=huang
-export LOGNAME=huang
-export HOME=/home/huang
-export XDG_CONFIG_HOME="/home/huang/.config"
-export XDG_DATA_HOME="/home/huang/.local/share"
-export XDG_CACHE_HOME="/home/huang/.cache"
+USER="$(id -un)"
+LOGNAME="$USER"
+HOME="$(getent passwd "$USER" | cut -d: -f6)"
+export USER LOGNAME HOME
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_CACHE_HOME="$HOME/.cache"
 
 unset DBUS_SESSION_BUS_ADDRESS
 unset XDG_SESSION_ID
@@ -29,7 +30,7 @@ exec dbus-run-session -- /bin/sh -c '
     fi
 
     if command -v gnome-keyring-daemon >/dev/null 2>&1; then
-        export GNOME_KEYRING_CONTROL="/run/user/1000/keyring-crd"
+        export GNOME_KEYRING_CONTROL="/run/user/$(id -u)/keyring-crd"
         mkdir -p "$GNOME_KEYRING_CONTROL"
         chmod 700 "$GNOME_KEYRING_CONTROL"
         eval $(gnome-keyring-daemon --start --components=secrets,ssh --control-directory="$GNOME_KEYRING_CONTROL")
