@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # setup.sh：Chrome 遠端桌面（讓別的裝置連進這台電腦）。可重複執行，做過的步驟會跳過。
-#   ./setup.sh           下載安裝 → 建立設定檔捷徑 → 登入 Google 並設定 PIN
+#   ./setup.sh           下載安裝 → 建立設定檔捷徑 → 登入 Google 並設定 PIN → 開機自動啟動（systemd）
 #   ./setup.sh --link    只建立設定檔捷徑（還原電腦時用，不需要 sudo）
 #   ./setup.sh --login   重新登入（換帳號、換電腦名稱，或網頁上的電腦被刪掉時）
 # 桌面設定檔放在 ~/DATA/app_data/chrome-remote-desktop（由 restic 備份），家目錄的是捷徑。
@@ -67,8 +67,16 @@ login() {
     || die "登入失敗。授權碼只能用一次，而且幾分鐘就過期，請重新複製再跑：./setup.sh --login"
   echo "✔ 登入好了。從別的裝置連線：https://remotedesktop.google.com/access"
 }
+service() {
+  echo "== 4. 開機自動啟動 =="
+  # 服務檔由 Google 的套件提供，登入時通常已經啟用；沒有才補上。正在跑的不重啟，才不會斷線
+  local u; u="chrome-remote-desktop@$(id -un).service"
+  systemctl is-enabled -q "$u" 2>/dev/null || sudo systemctl enable "$u" || die "無法設定開機啟動"
+  systemctl is-active -q "$u" || sudo systemctl start "$u" || die "服務沒有啟動，看原因：journalctl -u $u"
+  echo "✔ $u 已啟用，正在執行"
+}
 case "$MODE" in
   --link) link_config ;;
-  --login) [ -x "$START_HOST" ] || die "還沒安裝，請先跑 ./setup.sh"; login ;;
-  all) install_pkg; echo; link_config; echo; login ;;
+  --login) [ -x "$START_HOST" ] || die "還沒安裝，請先跑 ./setup.sh"; login; echo; service ;;
+  all) install_pkg; echo; link_config; echo; login; echo; service ;;
 esac
