@@ -71,6 +71,9 @@ service() {
   echo "== 4. 開機自動啟動 =="
   # 服務檔由 Google 的套件提供，登入時通常已經啟用；沒有才補上。正在跑的不重啟，才不會斷線
   local u; u="chrome-remote-desktop@$(id -un).service"
+  if ! id -nG "$(id -un)" | grep -qw chrome-remote-desktop; then
+    { getent group chrome-remote-desktop >/dev/null || sudo groupadd chrome-remote-desktop; } && sudo usermod -aG chrome-remote-desktop "$(id -un)" || die "無法加入 chrome-remote-desktop 群組"
+  fi
   systemctl is-enabled -q "$u" 2>/dev/null || sudo systemctl enable "$u" || die "無法設定開機啟動"
   systemctl is-active -q "$u" || sudo systemctl start "$u" || die "服務沒有啟動，看原因：journalctl -u $u"
   echo "✔ $u 已啟用，正在執行"
