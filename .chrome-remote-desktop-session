@@ -1,0 +1,41 @@
+#!/bin/sh
+
+export USER=huang
+export LOGNAME=huang
+export HOME=/home/huang
+export XDG_CONFIG_HOME="/home/huang/.config"
+export XDG_DATA_HOME="/home/huang/.local/share"
+export XDG_CACHE_HOME="/home/huang/.cache"
+
+unset DBUS_SESSION_BUS_ADDRESS
+unset XDG_SESSION_ID
+
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export CINNAMON_2D=1
+
+export NO_AT_BRIDGE=1
+export GTK_A11Y=none
+
+export XDG_CURRENT_DESKTOP=X-Cinnamon:Cinnamon:GNOME
+export XDG_SESSION_DESKTOP=cinnamon2d
+export DESKTOP_SESSION=cinnamon2d
+
+exec dbus-run-session -- /bin/sh -c '
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        dbus-update-activation-environment \
+            DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS \
+            HOME USER XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+    fi
+
+    if command -v gnome-keyring-daemon >/dev/null 2>&1; then
+        export GNOME_KEYRING_CONTROL="/run/user/1000/keyring-crd"
+        mkdir -p "$GNOME_KEYRING_CONTROL"
+        chmod 700 "$GNOME_KEYRING_CONTROL"
+        eval $(gnome-keyring-daemon --start --components=secrets,ssh --control-directory="$GNOME_KEYRING_CONTROL")
+        export SSH_AUTH_SOCK
+    fi
+
+
+    exec /usr/bin/cinnamon-session-cinnamon2d
+'
