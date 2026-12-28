@@ -3,12 +3,12 @@
 #   ./setup.sh           下載安裝 → 建立設定檔捷徑 → 登入 Google 並設定 PIN
 #   ./setup.sh --link    只建立設定檔捷徑（還原電腦時用，不需要 sudo）
 #   ./setup.sh --login   重新登入（換帳號、換電腦名稱，或網頁上的電腦被刪掉時）
-# 桌面設定檔放在 ~/DATA/app_data/chrome-remote-desktop（由 restic 備份），家目錄的是捷徑。
+# 桌面設定檔放在 ~/DATA/app_data/crd（由 restic 備份），家目錄的是捷徑。
 # app_data 已經有設定就沿用；沒有才複製這個資料夾的範本。登入資料綁定這台電腦，不備份，新電腦要重新登入。
 set -uo pipefail
 SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/.chrome-remote-desktop-session"
 LINK="${HOME:?}/.chrome-remote-desktop-session"
-APP="${APP_DATA_ROOT:-$HOME/DATA/app_data}/chrome-remote-desktop"; DST="$APP/.chrome-remote-desktop-session"
+APP="${APP_DATA_ROOT:-$HOME/DATA/app_data}/crd"; DST="$APP/.chrome-remote-desktop-session"
 START_HOST="${CRD_START_HOST:-/opt/google/chrome-remote-desktop/start-host}"
 URL=https://remotedesktop.google.com/headless
 die() { echo "✘ $*" >&2; exit 1; }
@@ -29,6 +29,11 @@ install_pkg() {
 }
 link_config() {
   echo "== 2. 桌面設定檔 =="
+  if [ ! -s "$DST" ]; then   # 已經自己放好設定，但檔名不同：只有一個檔案時就用它
+    local f=(); mapfile -t f < <(find "$APP" -maxdepth 1 -type f -size +0 2>/dev/null)
+    [ "${#f[@]}" -le 1 ] || die "$APP 裡有好幾個檔案，請把要用的改名成 .chrome-remote-desktop-session"
+    [ "${#f[@]}" = 0 ] || DST="${f[0]}"
+  fi
   if [ -s "$DST" ]; then echo "• 沿用 $DST"
   else
     mkdir -p "$APP" && cp -- "$SRC" "$DST" || die "設定檔沒有複製成功"
