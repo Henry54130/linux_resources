@@ -10,17 +10,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "=== 1. 安裝 Fcitx5 輸入法框架與支援庫 ==="
 apt-get update
+# 舊版本沒有全部的 frontend（Debian 12 沒有 -all，Ubuntu 22.04 / Mint 21 也沒有 -qt6），有的才裝
+frontends=()
+for p in fcitx5-frontend-{all,gtk2,gtk3,gtk4,qt5,qt6}; do
+  if apt-cache show "$p" >/dev/null 2>&1; then frontends+=("$p"); else echo "這個系統沒有 $p，略過"; fi
+done
 apt-get install -y \
   fcitx5 \
   fcitx5-config-qt \
   fcitx5-data \
-  fcitx5-frontend-all \
-  fcitx5-frontend-gtk3 \
-  fcitx5-frontend-gtk4 \
-  fcitx5-frontend-qt5 \
-  fcitx5-frontend-qt6 \
   fcitx5-modules \
-  im-config
+  im-config \
+  "${frontends[@]}"
 
 echo "=== 2. 設定預設輸入法框架為 Fcitx5 ==="
 im-config -n fcitx5

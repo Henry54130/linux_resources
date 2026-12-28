@@ -71,6 +71,8 @@ else
 fi
 
 # One service file per remote.
+# WebDAV cannot report remote changes, so keep the directory cache short:
+# with a long cache, files changed on other devices stay invisible that long.
 for REMOTE_NAME in "${REMOTES[@]}"; do
     MOUNT_DIR="${HOME}/rclone/${REMOTE_NAME}"
     SERVICE_FILE="${SERVICE_DIR}/rclone-${REMOTE_NAME}.service"
@@ -95,7 +97,7 @@ ExecStart=/usr/bin/rclone mount ${REMOTE_NAME}: %h/rclone/${REMOTE_NAME} \\
   --config=%h/.config/rclone/rclone.conf \\
   --vfs-cache-mode writes \\
   --vfs-cache-max-size 10G \\
-  --dir-cache-time 72h \\
+  --dir-cache-time 1m \\
   --vfs-read-chunk-size 32M
 ExecStop=/bin/fusermount -u %h/rclone/${REMOTE_NAME}
 Restart=on-failure
@@ -116,7 +118,8 @@ for REMOTE_NAME in "${REMOTES[@]}"; do
 
     log ""
     log "==> Enabling and starting ${SERVICE_NAME}..."
-    systemctl --user enable --now "${SERVICE_NAME}"
+    systemctl --user enable "${SERVICE_NAME}"
+    systemctl --user restart "${SERVICE_NAME}" # restart: apply the new unit when re-run
 
     log "==> [${REMOTE_NAME}] Capturing diagnostics snapshot for debugging..."
     {

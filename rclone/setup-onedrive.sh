@@ -100,7 +100,8 @@ for REMOTE_NAME in "${REMOTES[@]}"; do
 
     log ""
     log "==> Enabling and starting ${SERVICE_NAME}..."
-    systemctl --user enable --now "${SERVICE_NAME}"
+    systemctl --user enable "${SERVICE_NAME}"
+    systemctl --user restart "${SERVICE_NAME}" # restart: apply the new unit when re-run
 
     log "==> [${REMOTE_NAME}] Capturing diagnostics snapshot for debugging..."
     {
