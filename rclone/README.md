@@ -51,6 +51,12 @@ cd ~ && curl -fsSL https://github.com/Henry54130/linux_resources/archive/refs/he
 
 ---
 
+## 登入設定的備份
+
+`./link-config.sh` 把 `~/.config/rclone` 搬到 `~/DATA/app_data/rclone`，原位置改成捷徑，讓登入設定跟著 `~/DATA` 備份。新電腦還原 `~/DATA` 後再跑一次就會接回。
+
+---
+
 ## 本地安裝方式
 
 若已下載倉庫，進入目錄執行對應指令即可：
