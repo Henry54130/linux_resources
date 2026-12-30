@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""pack.py：重裝電腦前，在舊電腦上把 ~/DATA 打包成一個檔案放進 USB，再從 USB 讀回來逐一比對，完全一樣才顯示「可以刷機」。
-  ./pack.py               自己找插著的 USB
-  ./pack.py /media/USB名稱  指定 USB
-  ./pack.py USB DATA資料夾  要打包的不在 ~/DATA 時
-打包時會停掉用到 DATA 的容器和 cron，結束後（包括失敗和 Ctrl-C）問要不要開回來。原本的 DATA 只讀不改。
-USB 上會多一個 DATA-日期-時間 資料夾，裡面的 restore.sh 給新電腦用。USB 是哪種格式都可以，FAT32 會自動分割。
+"""pack.py：重裝電腦前，在舊電腦上把 ~/DATA 打包成一個檔案放進 USB 或筆電，再讀回來逐一比對，完全一樣才顯示「可以刷機」。
+  ./pack.py                    自己找插著的 USB
+  ./pack.py /media/USB名稱       指定 USB
+  ./pack.py 使用者@主機          經過 SSH 直接傳到筆電的家目錄，這台電腦不用先存一份
+  ./pack.py 使用者@主機:資料夾    放在筆電的其他資料夾
+  ./pack.py 目的地 DATA資料夾    要打包的不在 ~/DATA 時
+  --restart                    結束時不問，直接把停掉的服務開回來（只是備份、不刷機時用）
+打包時會停掉用到 DATA 的容器和 cron，結束後（包括失敗、斷線和 Ctrl-C）問要不要開回來。原本的 DATA 只讀不改。
+目的地會多一個 DATA-日期-時間 資料夾，裡面的 restore.sh 給新電腦用。USB 是哪種格式都可以，FAT32 會自動分割。
 結束代碼：0 可以刷機　1 不可以　2 沒辦法開始　130 中斷
 """
-import glob, hashlib, json, os, pwd, random, shlex, shutil, signal, stat, struct, subprocess, sys, tarfile, tempfile, threading, time
+import glob, hashlib, json, os, pwd, random, re, shlex, shutil, signal, stat, struct, subprocess, sys, tarfile, tempfile, threading, time
 
 SHOW = 10                      # 每一類在畫面上最多列幾個
 CHUNK = 4 << 20
@@ -101,6 +104,256 @@ def find_usb(system):
     return found[0]
 
 
+class Usb:
+    """打包檔放在 USB"""
+    name, broken, speed = "USB", "這支 USB 可能壞了", "USB 的速度"
+
+    def __init__(self, path, fs):
+        self.path, self.fs, self.out = path, fs, ""
+        self.part = FAT_PART if fs in ("vfat", "msdos") else 0
+
+    def free(self):
+        return shutil.disk_usage(self.path).free
+
+    def unfinished(self):
+        return [os.path.basename(d) for d in glob.glob(os.path.join(glob.escape(self.path), "DATA-*-unfinished"))]
+
+    def about(self, guess, free):
+        return f"USB ：{show(self.path)}（{self.fs}，{guess}剩 {size(free)}）"
+
+    def prepare(self):
+        pass
+
+    def mkdir(self, name):
+        out = os.path.join(self.path, name)
+        try:
+            os.mkdir(out, 0o755)
+        except OSError as e:
+            die(f"USB 不能寫入：{e.strerror}")
+        self.out = out
+
+    def create(self, name):
+        return open(os.path.join(self.out, name), "xb")
+
+    def flush(self, f):
+        f.flush()
+        os.fsync(f.fileno())
+
+    def open(self, name):
+        path = os.path.join(self.out, name)
+        drop_cache(path)
+        return open(path, "rb", buffering=0)
+
+    def finish(self, parts, name):
+        for n, _, _ in parts:
+            os.chmod(os.path.join(self.out, n), 0o600)      # 裡面有密碼；FAT、exFAT 沒有權限，這行沒作用
+        final = os.path.join(self.path, name)
+        os.rename(self.out, final)
+        self.out = final
+        os.sync()
+
+    def remove(self):
+        shutil.rmtree(self.out, ignore_errors=True)
+        return not os.path.exists(self.out)
+
+    def done(self, name):
+        return (f"  打包檔：{show(self.out)}\n  新電腦上執行：bash /media/…/{name}/restore.sh\n"
+                "  包裡有密碼和 token，沒有加密，USB 要收好。拔掉前先在檔案管理員退出")
+
+    def close(self):
+        pass
+
+
+# ---------- 筆電 ----------
+REMOTE = re.compile(r"([^/@:\s]+@[^/@:\s-][^/@:\s]*)(?::([^\n]*))?")
+
+
+class Pipe:
+    """經過 SSH 讀或寫一個檔案。結束時確認對方真的做完，沒做完就說原因"""
+
+    def __init__(self, dst, script, **kw):
+        self.dst, self.err = dst, tempfile.TemporaryFile()
+        self.proc = dst.popen(script, stderr=self.err, bufsize=0, **kw)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, *_):
+        if kind:
+            self.proc.kill()
+            self.proc.wait()
+        else:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            self.check()
+
+    def write(self, data):
+        left = memoryview(data)
+        try:
+            while left:
+                left = left[self.proc.stdin.write(left):]
+        except BrokenPipeError:
+            self.check()
+            die("傳到筆電時中斷了")
+
+    def read(self, n=-1):
+        return self.proc.stdout.read(n)
+
+    def check(self):
+        code = self.proc.wait()
+        if code:
+            self.err.seek(0)
+            self.dst.fail(code, self.err.read().decode("utf-8", "replace"))
+
+
+class Laptop:
+    """打包檔經過 SSH 放在另一台電腦。對方只要能用 SSH 登入，不用裝東西。
+    只登入一次，之後都用同一條連線：中途不用再輸入密碼，停掉服務後查不到主機名稱也不影響"""
+    name, broken, speed, part = "筆電", "筆電的硬碟可能壞了", "網路的速度", 0
+
+    def __init__(self, target, user):
+        self.target, self.out, self.procs, self.hold = target, "", [], None
+        self.host, d = REMOTE.fullmatch(target).groups()
+        d = re.sub(r"^~(/+|$)", "", d or "")       # 登入後就在家目錄
+        self.dir = d if d.startswith("/") else "./" + d
+        self.prefix = f"{self.host}:{d.rstrip('/')}/" if d.strip("/") else f"{self.host}:{'/' if d else ''}"
+        if not shutil.which("ssh"):
+            die("沒有 ssh，先安裝：sudo apt-get install -y openssh-client")
+        me = pwd.getpwnam(user)                   # 用你的帳號連，才會用到你的金鑰和 known_hosts
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SUDO_") and k not in ("DISPLAY", "SSH_ASKPASS")}
+        self.who = {"user": me.pw_uid, "group": me.pw_gid, "extra_groups": os.getgrouplist(user, me.pw_gid),
+                    "env": {**env, "HOME": me.pw_dir, "USER": user, "LOGNAME": user}}
+        self.tmp = tempfile.mkdtemp(prefix="pack-data-")
+        os.chown(self.tmp, me.pw_uid, me.pw_gid)
+        self.opts = ["-T", "-o", "ClearAllForwardings=yes", "-o", "RemoteCommand=none", "-o", "PermitLocalCommand=no", "-o", "LogLevel=ERROR"]
+        self.sock = ["-S", f"{self.tmp}/ssh"]
+        # 主連線斷掉時就失敗，不要自己重連又問密碼
+        self.mux = ["ssh", *self.sock, *self.opts, "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=false", self.host]
+
+    def script(self, text):
+        return "sh -c " + q(f"LC_ALL=C; export LC_ALL; umask 077; cd {q(self.dir)} || exit 11; {text}")
+
+    def connect(self):
+        print(f"• 連到 {show(self.host)}", flush=True)
+        # 2 分鐘沒有回應才算斷線：上傳塞滿網路時，回應會變慢
+        r = subprocess.run(["ssh", "-M", *self.sock, *self.opts, "-o", "ControlPersist=60", "-o", "ConnectTimeout=15",
+                            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=8", self.host,
+                            "echo pack-data; " + self.script("echo here; echo \"id=$(cat /etc/machine-id 2>/dev/null)\"; "
+                                                             "dd if=/dev/null iflag=nocache count=0 2>/dev/null && echo nocache; "
+                                                             "for d in DATA-*-unfinished; do [ ! -d \"$d\" ] || echo \"old=$d\"; done")],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, errors="replace", **self.who)
+        if r.returncode == 255:
+            die(f"連不到 {show(self.host)}，或沒辦法登入，原因在上面。確認筆電開著、連上網路（Tailscale 也要）、帳號和密碼正確")
+        got = r.stdout.splitlines()
+        if got[:1] != ["pack-data"]:
+            die("筆電登入時會先印出別的文字，檔案會傳壞。先把它 ~/.bashrc 裡的 echo 拿掉" if "pack-data" in got else
+                "筆電沒辦法執行一般的 Linux 指令，不能用")
+        if r.returncode == 11:
+            die(f"筆電上找不到資料夾 {show(self.dir)}。先建立它，或只寫 {show(self.host)}，會放在家目錄")
+        if "here" not in got:
+            die("筆電沒辦法執行一般的 Linux 指令，不能用")
+        self.old = [l[4:] for l in got if l.startswith("old=")]
+        self.nocache = "nocache" in got
+        try:
+            mine = open("/etc/machine-id").read().strip()
+        except OSError:
+            mine = ""
+        if mine and f"id={mine}" in got:
+            die(f"{show(self.host)} 就是這台電腦，刷機會一起清掉。要填另一台電腦")
+        self.hold = self.popen("cat >/dev/null", stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)   # 沒在傳的時候也不要斷線
+
+    def popen(self, text, **kw):
+        p = subprocess.Popen([*self.mux, self.script(text)], start_new_session=True, **{"stdin": subprocess.DEVNULL, **kw}, **self.who)
+        self.procs = [x for x in self.procs if x.poll() is None] + [p]
+        return p
+
+    def sh(self, text):
+        with Pipe(self, text, stdout=subprocess.PIPE) as p:
+            return p.read().decode("utf-8", "replace")
+
+    def fail(self, code, err):
+        if code == 255:
+            die("和筆電的連線斷了。可能是筆電睡著、關機，或網路斷了")
+        if code == 11:
+            die(f"筆電上的資料夾 {show(self.dir)} 不見了")
+        if "No space left" in err or "quota" in err:
+            die("筆電的空間滿了")
+        lines = err.strip().splitlines()
+        die(f"筆電那邊失敗：{show(lines[-1]) if lines else f'結束代碼 {code}'}")
+
+    def free(self):
+        m = re.search(r"(\S+)\s+\d+\s+\d+\s+(\d+)\s+\d+%", self.sh("df -Pk ."))
+        if not m:
+            die("問不到筆電剩多少空間")
+        if m[1] in ("tmpfs", "ramfs"):
+            die(f"筆電的 {show(self.dir)} 在記憶體裡，關機就不見了。換一個資料夾")
+        return int(m[2]) * 1024
+
+    def unfinished(self):
+        return self.old
+
+    def about(self, guess, free):
+        return f"筆電：{show(self.target)}（{guess}剩 {size(free)}）\n      要一直開著、接電源，不要闔上"
+
+    def prepare(self):
+        """停掉服務前先確認寫得進去，而且只有這個帳號讀得到"""
+        got = self.sh('t=.pack-data-$$; mkdir "$t" 2>/dev/null || { echo no; exit 0; }; ls -ld "$t"; rmdir "$t"')
+        if not got.startswith("d"):
+            die(f"筆電的 {show(self.dir)} 不能寫入")
+        if not got.startswith("drwx------"):
+            die(f"筆電的 {show(self.dir)} 存不了權限，別的帳號也會讀得到打包檔。換一個資料夾，例如家目錄")
+
+    def mkdir(self, name):
+        self.out = name                           # 先記下來：指令送出後才斷線也要清掉
+        self.sh(f"mkdir {q(name)}")
+
+    def create(self, name):
+        return Pipe(self, f"cat >{q(f'{self.out}/{name}')} && sync", stdin=subprocess.PIPE)
+
+    def flush(self, f):
+        pass
+
+    def open(self, name):
+        path = q(f"{self.out}/{name}")            # dd 這行讓下一次讀取真的從硬碟讀，不是記憶體裡的暫存
+        return Pipe(self, f"dd if={path} iflag=nocache count=0 2>/dev/null; exec cat {path}", stdout=subprocess.PIPE)
+
+    def finish(self, parts, name):
+        self.sh(f"[ ! -e {q(name)} ] && mv {q(self.out)} {q(name)} && sync")
+        self.out = name
+
+    def remove(self):
+        """清掉沒完成的。連線斷了就再連一次，但不問密碼"""
+        for p in self.procs:
+            if p is not self.hold and p.poll() is None:
+                p.kill()
+        text = self.script(f"rm -rf {q(self.out)}")
+        for cmd in ([*self.mux, text], ["ssh", "-S", "none", *self.opts, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.host, text]):
+            try:
+                if subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True, timeout=30, **self.who).returncode == 0:
+                    return True
+            except subprocess.TimeoutExpired:
+                pass
+        return False
+
+    def done(self, name):
+        path = f"{self.prefix}DATA-*/restore.sh"
+        plain = re.fullmatch(r"[\w@.:/+*-]+", path)
+        return (f"  打包檔：{show(self.prefix + name)}\n"
+                f"  新電腦上執行（刷機後就看不到了，先拍照）：\n"
+                f"    scp {path if plain else q(path)} . && bash restore.sh {self.target if plain else q(self.target)}\n"
+                f"  包裡有密碼和 token，沒有加密，筆電上只有 {show(self.host.split('@')[0])} 這個帳號和管理員讀得到。還原完就刪掉"
+                + ("" if self.nocache else "\n  ⚠ 筆電沒辦法略過記憶體裡的暫存，所以沒有確認到硬碟真的寫好"))
+
+    def close(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+        subprocess.run([*self.mux[:-1], "-O", "exit", self.host], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, start_new_session=True, timeout=10, **self.who)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
 # ---------- 誰在寫 DATA ----------
 def writers():
     """正在開著檔案寫入的程式：{(硬碟, inode): 程式}。用 inode 比對，容器裡的程式也認得"""
@@ -150,7 +403,8 @@ def containers(src):
 class Services:
     """停掉會寫入 DATA 的容器和 cron，之後只開回自己停掉的"""
 
-    def __init__(self):
+    def __init__(self, auto=False):
+        self.auto = auto                   # 結束時不問，直接開回來
         self.ids, self.cron = {}, ""       # {id: 名稱}，cron 的服務名稱
         try:
             with open(STATE) as f:
@@ -222,7 +476,7 @@ class Services:
         else:
             text, yes = "要開回來嗎？[Y/n] ", True
         try:
-            if not sys.stdin.isatty():
+            if self.auto or not sys.stdin.isatty():
                 raise EOFError
             a = input(text).strip().lower()
             yes = a in ("y", "yes") if a else yes
@@ -341,8 +595,8 @@ def drop_cache(path):
         os.close(fd)
 
 
-def pack(src, out, total, part_size):
-    """tar | zstd，分段寫進 USB；回傳 [(檔名, sha256)]"""
+def pack(src, dst, total):
+    """tar | zstd，寫到目的地；回傳 [(檔名, sha256, 大小)]"""
     err = tempfile.TemporaryFile()
     tar = subprocess.Popen(
         ["tar", "--create", "--format=posix", "--pax-option=delete=atime,delete=ctime", "--sparse", "--numeric-owner",
@@ -354,9 +608,9 @@ def pack(src, out, total, part_size):
     try:
         data = zst.stdout.read(1 << 20)
         while data:
-            name = "DATA.tar.zst" + (f".{len(parts):03d}" if part_size else "")
-            sha, room = hashlib.sha256(), part_size or float("inf")
-            with open(os.path.join(out, name), "xb") as f:
+            name = "DATA.tar.zst" + (f".{len(parts):03d}" if dst.part else "")
+            sha, room, before = hashlib.sha256(), dst.part or float("inf"), wrote
+            with dst.create(name) as f:
                 while data and room:
                     piece = data[:room] if room < len(data) else data
                     f.write(piece)
@@ -365,8 +619,7 @@ def pack(src, out, total, part_size):
                     wrote += len(piece)
                     data = data[len(piece):] or zst.stdout.read(1 << 20)
                     if wrote // (64 << 20) != (wrote - len(piece)) // (64 << 20):
-                        f.flush()
-                        os.fdatasync(f.fileno())   # 邊寫邊送進 USB，進度才準
+                        dst.flush(f)       # 邊寫邊送進 USB，進度才準
                     try:
                         with open(f"/proc/{zst.pid}/io") as io:
                             done = min(int(io.readline().split()[1]), total)
@@ -375,9 +628,8 @@ def pack(src, out, total, part_size):
                     used = time.monotonic() - start
                     left = f"，剩下約 {span(used / done * (total - done))}" if used > 5 and done else ""
                     progress(f"打包：{size(done)} / {size(total)}（{100 * done // max(total, 1)}%），寫了 {size(wrote)}{left}")
-                f.flush()
-                os.fsync(f.fileno())
-            parts.append((name, sha.hexdigest()))
+                dst.flush(f)
+            parts.append((name, sha.hexdigest(), wrote - before))
         codes = tar.wait(), zst.wait()
     finally:
         for p in (tar, zst):
@@ -392,7 +644,7 @@ def pack(src, out, total, part_size):
     return parts
 
 
-# ---------- 從 USB 讀回來比對 ----------
+# ---------- 讀回來比對 ----------
 KINDS = [
     ("missing", "包裡沒有"),
     ("changed", "打包開始後又被改過"),
@@ -454,8 +706,8 @@ def attrs_tar(pax, mode):
 
 
 class Verify:
-    def __init__(self, src, out, parts, since):
-        self.src, self.out, self.parts, self.since = src, out, parts, since
+    def __init__(self, src, dst, parts, since):
+        self.src, self.dst, self.parts, self.since = src, dst, parts, since
         self.diff = {k: [] for k, _ in KINDS}
         self.seen, self.inodes = set(), {}
         self.read = self.tar_bytes = 0
@@ -465,11 +717,11 @@ class Verify:
         self.diff[kind].append((rel or ".", note))
 
     def feed(self, pipe):
-        """從 USB 讀，算 sha256，交給 zstd 解開"""
+        """從目的地讀，算 sha256，交給 zstd 解開"""
         try:
-            for name, want in self.parts:
-                sha, path = hashlib.sha256(), os.path.join(self.out, name)
-                with open(path, "rb", buffering=0) as f:
+            for name, want, _ in self.parts:
+                sha = hashlib.sha256()
+                with self.dst.open(name) as f:
                     while x := f.read(CHUNK):
                         sha.update(x)
                         self.read += len(x)
@@ -478,9 +730,11 @@ class Verify:
                         except BrokenPipeError:
                             pass               # 解不開，後面會報；這裡繼續把檔案讀完
                 if sha.hexdigest() != want:
-                    self.broken = self.broken or f"{name} 讀回來和寫進去的不一樣，這支 USB 可能壞了"
+                    self.broken = self.broken or f"{name} 讀回來和寫進去的不一樣，{self.dst.broken}"
         except OSError as e:
-            self.broken = f"從 USB 讀取失敗：{e.strerror}"
+            self.broken = f"從 {self.dst.name} 讀取失敗：{e.strerror}"
+        except Stop as e:
+            self.broken = str(e)
         finally:
             try:
                 pipe.close()
@@ -488,9 +742,7 @@ class Verify:
                 pass
 
     def run(self):
-        total, start = sum(os.path.getsize(os.path.join(self.out, n)) for n, _ in self.parts), time.monotonic()
-        for n, _ in self.parts:
-            drop_cache(os.path.join(self.out, n))
+        total, start = sum(n for _, _, n in self.parts), time.monotonic()
         zst = subprocess.Popen(["zstd", "-d", "-q", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         feeder = threading.Thread(target=self.feed, args=(zst.stdin,), daemon=True)
         feeder.start()
@@ -501,7 +753,7 @@ class Verify:
                 self.tar_bytes += len(x)
                 used, got = time.monotonic() - start, self.read
                 left = f"，剩下約 {span(used / got * (total - got))}" if used > 5 and got else ""
-                progress(f"從 USB 讀回來比對：{size(got)} / {size(total)}（{100 * got // max(total, 1)}%）{left}")
+                progress(f"從 {self.dst.name} 讀回來比對：{size(got)} / {size(total)}（{100 * got // max(total, 1)}%）{left}")
                 return x
         stream = Count()
         try:
@@ -680,7 +932,7 @@ def ask(text):
         return "n"
 
 
-def work(src, usb, fs, services, user, home):
+def work(src, dst, services, user, home):
     here = os.path.dirname(os.path.realpath(__file__))
     if not shutil.which("zstd"):
         print("• 需要壓縮工具 zstd：sudo apt-get install -y zstd", flush=True)
@@ -692,28 +944,29 @@ def work(src, usb, fs, services, user, home):
         die("原本的 DATA 是空的")
     if scan.errors:
         die("有讀不到的檔案：\n" + "\n".join("    " + x for x in scan.errors[:SHOW]))
-    free = shutil.disk_usage(usb).free
+    free = dst.free()
     need, guess = scan.bytes + scan.count * 2048 + (64 << 20), ""
     if free < need:                        # 不壓縮放不下，抽樣估計壓縮後夠不夠
         need = min(need, scan.bytes * scan.ratio() * 1.1 + (64 << 20))
         guess = f"壓縮後估計 {size(need)}，"
         if free < need:
-            die(f"USB 空間不夠：DATA {size(scan.bytes)}，{guess}USB 只剩 {size(free)}")
+            die(f"{dst.name} 空間不夠：DATA {size(scan.bytes)}，{guess}{dst.name} 只剩 {size(free)}")
 
-    for d in glob.glob(os.path.join(glob.escape(usb), "DATA-*-unfinished")):
-        print(f"• USB 上有上次沒完成的 {show(os.path.basename(d))}，不能用，可以刪掉")
+    for d in dst.unfinished():
+        print(f"• {dst.name} 上有上次沒完成的 {show(d)}，不能用，可以刪掉")
     running = containers(src)
-    print(f"DATA：{show(src)}（{scan.count:,} 個，{size(scan.bytes)}）\nUSB ：{show(usb)}（{fs}，{guess}剩 {size(free)}）\n\n接下來會：")
+    print(f"DATA：{show(src)}（{scan.count:,} 個，{size(scan.bytes)}）\n{dst.about(guess, free)}\n\n接下來會：")
     print(f"  1. 停掉 {len(running)} 個容器：{'、'.join(n for _, n, _ in running)}" if running else "  1. 沒有容器在用 DATA，不用停")
     gone = [n for _, n, rm in running if rm]
     if gone:
         print(f"     {'、'.join(gone)} 停掉就會消失（--rm），之後要自己重新啟動")
     print("     停掉 cron，打包時所有排程都不會跑\n"
-          "  2. 打包壓縮到 USB，再從 USB 讀回來逐一比對。時間看 USB 的速度，開始後會顯示\n"
-          "  3. 問要不要把停掉的開回來")
+          f"  2. 打包壓縮到 {dst.name}，再從 {dst.name} 讀回來逐一比對。時間看{dst.speed}，開始後會顯示\n"
+          f"  3. {'把停掉的開回來' if services.auto else '問要不要把停掉的開回來'}")
     if ask("開始嗎？[y/N] ") not in ("y", "yes"):
         die("已取消，什麼都沒改")
 
+    dst.prepare()
     services.stop(src)
     while True:
         scan = Scan(src)
@@ -726,36 +979,28 @@ def work(src, usb, fs, services, user, home):
             die("還有程式在寫 DATA")
 
     name = time.strftime("DATA-%Y%m%d-%H%M%S")
-    out = os.path.join(usb, name + "-unfinished")
     try:
-        os.mkdir(out, 0o755)
-    except OSError as e:
-        die(f"USB 不能寫入：{e.strerror}")
-    try:
+        dst.mkdir(name + "-unfinished")
         since = time.time_ns()
-        parts = pack(src, out, scan.bytes, FAT_PART if fs in ("vfat", "msdos") else 0)
-        v = Verify(src, out, parts, since)
+        parts = pack(src, dst, scan.bytes)
+        v = Verify(src, dst, parts, since)
         v.run()
         if report(v.diff):
             die("打包檔和原本的不一樣。先處理上面列的，再重新跑一次")
         small = {"restore.sh": open(os.path.join(here, "restore.sh")).read(),
-                 "SHA256SUMS": "".join(f"{h}  {n}\n" for n, h in parts),
+                 "SHA256SUMS": "".join(f"{h}  {n}\n" for n, h, _ in parts),
                  "info.txt": f"files={scan.count - scan.sockets}\nbytes={scan.bytes}\ntar_bytes={v.tar_bytes}\nuid={os.lstat(src).st_uid}\n"}
         for n, text in small.items():
-            p = os.path.join(out, n)
-            with open(p, "x", encoding="utf-8") as f:
-                f.write(text)
-            drop_cache(p)
-            if open(p, encoding="utf-8", errors="replace").read() != text:
-                die(f"{n} 讀回來不一樣，這支 USB 可能壞了")
-        for n, _ in parts:
-            os.chmod(os.path.join(out, n), 0o600)      # 裡面有密碼；FAT、exFAT 沒有權限，這行沒作用
-        final = os.path.join(usb, name)
-        os.rename(out, final)
-        os.sync()
+            with dst.create(n) as f:
+                f.write(text.encode())
+                dst.flush(f)
+            with dst.open(n) as f:
+                if f.read() != text.encode():
+                    die(f"{n} 讀回來不一樣，{dst.broken}")
+        dst.finish(parts, name)
     except BaseException as e:
-        shutil.rmtree(out, ignore_errors=True)
-        print(f"\n• 已刪掉 USB 上沒完成的 {name}-unfinished" if not os.path.exists(out) else f"\n• USB 上留有沒完成的 {show(out)}，可以刪掉")
+        if dst.out:
+            print(f"\n• 已刪掉 {dst.name} 上沒完成的 {name}-unfinished" if dst.remove() else f"\n• {dst.name} 上可能留有沒完成的 {name}-unfinished，不能用，可以刪掉")
         if isinstance(e, OSError):
             die(f"寫入或讀取失敗：{e.strerror}" + ("。USB 滿了，換大一點的" if e.errno == 28 else ""))
         raise
@@ -767,20 +1012,22 @@ def work(src, usb, fs, services, user, home):
         print("\n⚠ DATA 以外、刷機會不見的（只提醒）：")
         for n in notes:
             print(f"    {n}")
-    total = sum(os.path.getsize(os.path.join(final, n)) for n, _ in parts)
+    total = sum(n for _, _, n in parts)
     print(f"\n✔ 可以刷機：{scan.count - scan.sockets:,} 個、{size(scan.bytes)} 都和原本的一樣，壓縮後 {size(total)}")
-    print(f"  打包檔：{show(final)}\n  新電腦上執行：bash /media/…/{name}/restore.sh")
-    print("  包裡有密碼和 token，沒有加密，USB 要收好。拔掉前先在檔案管理員退出")
+    print(dst.done(name))
 
 
 def main():
-    args = sys.argv[1:]
+    args = [a for a in sys.argv[1:] if a != "--restart"]
+    auto, far = len(args) < len(sys.argv) - 1, bool(args and REMOTE.fullmatch(args[0]))
     if len(args) > 2 or any(a.startswith("-") for a in args):
         print(__doc__.strip())
         return 0 if args in (["--help"], ["-h"]) else 2
     if os.getuid() != 0:
         print("• 需要 sudo：有些檔案只有 root 讀得到，也要停掉服務", flush=True)
-        os.execvp("sudo", ["sudo", "/usr/bin/python3", "-I", os.path.realpath(__file__), *map(os.path.abspath, args)])
+        agent = os.environ.get("SSH_AUTH_SOCK") if far else None     # sudo 會清掉它，連筆電時要用你的金鑰
+        os.execvp("sudo", ["sudo", *(["/usr/bin/env", f"SSH_AUTH_SOCK={agent}"] if agent else []), "/usr/bin/python3", "-I", os.path.realpath(__file__),
+                           *(["--restart"] if auto else []), *(a if far and not i else os.path.abspath(a) for i, a in enumerate(args))])
 
     def bye(sig, _):
         if sig == signal.SIGHUP:           # 終端機關掉了，之後印什麼都會出錯
@@ -789,7 +1036,7 @@ def main():
     signal.signal(signal.SIGTERM, bye)
     signal.signal(signal.SIGHUP, bye)
 
-    services, code = Services(), 1
+    services, code, dst = Services(auto), 1, None
     if services.left:
         print("• 上次沒有正常結束，這些還停著：" + "、".join([*services.ids.values(), *([services.cron] if services.cron else [])]))
     try:
@@ -798,15 +1045,20 @@ def main():
         src = os.path.realpath(args[1] if len(args) > 1 else f"{home}/DATA")
         if not os.path.isdir(src):
             die(f"找不到 {show(src)}")
-        system = disks(mount_of("/")[0]) | disks(mount_of(src)[0])
-        usb = os.path.realpath(args[0]) if args else find_usb(system)
-        if not os.path.isdir(usb):
-            die(f"找不到 {show(usb)}")
-        dev, fs, _ = mount_of(usb)
-        mine = disks(dev)
-        if not mine or mine & system:
-            die(f"{show(usb)} 不是外接的 USB，刷機會一起清掉。可能是 USB 沒有掛上，請在檔案管理員點開它")
-        work(src, usb, fs, services, user, home)
+        if far:
+            dst = Laptop(args[0], user)
+            dst.connect()
+        else:
+            system = disks(mount_of("/")[0]) | disks(mount_of(src)[0])
+            usb = os.path.realpath(args[0]) if args else find_usb(system)
+            if not os.path.isdir(usb):
+                die(f"找不到 {show(usb)}")
+            dev, fs, _ = mount_of(usb)
+            mine = disks(dev)
+            if not mine or mine & system:
+                die(f"{show(usb)} 不是外接的 USB，刷機會一起清掉。可能是 USB 沒有掛上，請在檔案管理員點開它")
+            dst = Usb(usb, fs)
+        work(src, dst, services, user, home)
         code = 0
     except KeyboardInterrupt:
         clear()
@@ -816,7 +1068,13 @@ def main():
         clear()
         print(f"\n✘ {e}\n✘ 還不能刷機")
     finally:
-        services.start(code == 0)
+        try:
+            if dst:
+                dst.close()
+        except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+            pass
+        finally:
+            services.start(code == 0)
     return code
 
 
