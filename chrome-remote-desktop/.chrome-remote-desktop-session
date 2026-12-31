@@ -13,14 +13,24 @@ unset XDG_SESSION_ID
 
 export LIBGL_ALWAYS_SOFTWARE=1
 export GALLIUM_DRIVER=llvmpipe
-export CINNAMON_2D=1
-
 export NO_AT_BRIDGE=1
 export GTK_A11Y=none
 
-export XDG_CURRENT_DESKTOP=X-Cinnamon:Cinnamon:GNOME
-export XDG_SESSION_DESKTOP=cinnamon2d
-export DESKTOP_SESSION=cinnamon2d
+# 有 Cinnamon 就用 Cinnamon，沒有就用 KDE Plasma（X11）
+if [ -x /usr/bin/cinnamon-session-cinnamon2d ]; then
+    export CINNAMON_2D=1
+    export XDG_CURRENT_DESKTOP=X-Cinnamon:Cinnamon:GNOME
+    export XDG_SESSION_DESKTOP=cinnamon2d
+    export DESKTOP_SESSION=cinnamon2d
+    export CRD_SESSION=/usr/bin/cinnamon-session-cinnamon2d
+else
+    export XDG_CURRENT_DESKTOP=KDE
+    export XDG_SESSION_DESKTOP=KDE
+    export DESKTOP_SESSION=plasmax11
+    export XDG_SESSION_TYPE=x11
+    export KDE_FULL_SESSION=true
+    export CRD_SESSION=/usr/bin/startplasma-x11
+fi
 
 exec dbus-run-session -- /bin/sh -c '
     if command -v dbus-update-activation-environment >/dev/null 2>&1; then
@@ -38,5 +48,5 @@ exec dbus-run-session -- /bin/sh -c '
     fi
 
 
-    exec /usr/bin/cinnamon-session-cinnamon2d
+    exec "$CRD_SESSION"
 '
