@@ -29,7 +29,13 @@ install_pkg() {
 }
 link_config() {
   echo "== 2. 桌面設定檔 =="
-  if [ -s "$DST" ]; then echo "• 沿用 $DST"
+  # 舊版的設定只能開 Cinnamon，在沒有 Cinnamon 的電腦上是黑畫面：原本的留一份，換成範本
+  if [ -s "$DST" ] && [ ! -x /usr/bin/cinnamon-session-cinnamon2d ] && [ -x /usr/bin/startplasma-x11 ] \
+     && grep -q 'exec /usr/bin/cinnamon-session' "$DST" && ! grep -q startplasma "$DST"; then
+    local old; old="$DST.cinnamon_$(date +%Y%m%d_%H%M%S)"
+    cp -p -- "$DST" "$old" && cp -- "$SRC" "$DST" || die "設定檔沒有換成功"
+    echo "✔ 這台沒有 Cinnamon，換成可以開 KDE 的設定。原本的在 $old"
+  elif [ -s "$DST" ]; then echo "• 沿用 $DST"
   else
     mkdir -p "$APP" && cp -- "$SRC" "$DST" || die "設定檔沒有複製成功"
     echo "✔ 設定檔放到 $DST"
@@ -44,7 +50,7 @@ link_config() {
   fi
   ln -sfn "$DST" "$LINK" || die "捷徑沒有建好"
   echo "✔ $LINK -> $DST"
-  [ -x /usr/bin/cinnamon-session-cinnamon2d ] || ! grep -q cinnamon2d "$DST" || echo "⚠ 這台沒有 Cinnamon 桌面，要改 $DST 最後一行，不然會是黑畫面"
+  [ -x /usr/bin/cinnamon-session-cinnamon2d ] || ! grep -q 'exec /usr/bin/cinnamon' "$DST" || echo "⚠ 這台沒有 Cinnamon 桌面，要改 $DST 最後一行，不然會是黑畫面"
 }
 login() {
   echo "== 3. 登入 =="
