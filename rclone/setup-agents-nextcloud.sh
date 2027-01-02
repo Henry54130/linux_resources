@@ -98,8 +98,11 @@ repair_remote_url() {
 
     new_url="${entered_base}/remote.php/dav/files/${nc_uid}/"
     log "==> Updating only the WebDAV URL for ${REMOTE_NAME}; saved login credentials are unchanged."
-    if ! rclone config update "$REMOTE_NAME" url "$new_url" --no-output >>"$LOG_FILE" 2>&1; then
+    if update_error="$(rclone config update "$REMOTE_NAME" url "$new_url" 2>&1 >/dev/null)"; then
+        :
+    else
         log "Error: rclone could not update the remote URL. The mount/service was not changed."
+        log "rclone details: ${update_error}"
         return 1
     fi
 
@@ -110,10 +113,10 @@ repair_remote_url() {
 
     log "Error: the new URL still cannot list the WebDAV root. Restoring the previous URL."
     if [[ -n "$old_url" ]]; then
-        if rclone config update "$REMOTE_NAME" url "$old_url" --no-output >>"$LOG_FILE" 2>&1; then
+        if restore_error="$(rclone config update "$REMOTE_NAME" url "$old_url" 2>&1 >/dev/null)"; then
             log "    Previous URL restored. The mount/service was not changed."
         else
-            log "    WARNING: restoring the previous URL failed; inspect the rclone config before restarting the service."
+            log "    WARNING: restoring the previous URL failed: ${restore_error}"
         fi
     fi
     return 1
