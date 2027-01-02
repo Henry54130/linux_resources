@@ -39,7 +39,7 @@ cd ~ && curl -fsSL https://github.com/Henry54130/linux_resources/archive/refs/he
 ```
 
 ### 5. 設定 Agent Nextcloud 掛載（具名 remote，使用者服務 + linger，掛載至 `~/rclone/agents-nextcloud`）
-> **兩層掛載架構的第 1 層**：rclone 把 Nextcloud 掛到 `~/rclone/agents-nextcloud`，之後由 docker bind-mount 進 agent 容器的 `/workspace/agents-nextcloud`（第 2 層）。跟其他三個掛載一樣走 `rclone config create --obscure` 建立具名 remote（固定取名 `agents-nextcloud`，不用型別自動偵測，否則會跟個人 Nextcloud 的 webdav remote 搞混）；差別只在於這個掛載帶 `--allow-other --uid/--gid 1000`，且需要 `/etc/fuse.conf` 的 `user_allow_other`（腳本會嘗試自動加入）——因為 dockerd 是以 root 身分讀取這個 FUSE 掛載去 bind-mount，FUSE 預設連 root 都擋。本來想用範圍較小的 `allow_root`（只讓 root 進來，不給其他 host 使用者），但 rclone 的 mount 已經不支援這個 flag 了（上游 bazil/fuse#144 移除），所以只能用 `allow_other`。若尚未設定 remote，腳本會分別詢問 WebDAV UID、登入帳號和密碼，並在改動掛載前先測試 WebDAV 根目錄；UID 不存在或 remote 無法列取時會停止並顯示錯誤。
+> **兩層掛載架構的第 1 層**：rclone 把 Nextcloud 掛到 `~/rclone/agents-nextcloud`，之後由 docker bind-mount 進 agent 容器的 `/workspace/agents-nextcloud`（第 2 層）。具名 remote 固定取名 `agents-nextcloud`，避免跟個人 Nextcloud 的 webdav remote 搞混。掛載帶 `--allow-other --uid/--gid 1000`，且需要 `/etc/fuse.conf` 的 `user_allow_other`（腳本會嘗試自動加入），讓 Docker bind-mount 和容器內的 node 使用者能讀取。若 remote 已存在但 WebDAV URL 格式錯誤或根目錄列取失敗，腳本會只詢問 Nextcloud base URL 與 WebDAV UID，自動更新 URL、保留已存的登入憑證，並再次測試；測試失敗會還原舊 URL，且不會重啟掛載服務。首次建立 remote 時才會另外詢問登入帳號和密碼。
 ```bash
 cd ~ && curl -fsSL https://github.com/Henry54130/linux_resources/archive/refs/heads/main.tar.gz | tar -xz && cd linux_resources-main/rclone && ./setup-agents-nextcloud.sh && cd ../.. && rm -rf linux_resources-main
 ```

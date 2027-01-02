@@ -42,21 +42,97 @@ if ! rclone listremotes 2>/dev/null | grep -qx "${REMOTE_NAME}:"; then
 fi
 log "==> Using remote: ${REMOTE_NAME}"
 
-# Check the configured DAV path before touching the mount or service. A
-# Nextcloud login name (often an email address) is not always the DAV user ID.
-# Listing the remote root exercises the exact /remote.php/dav/files/<UID>/ URL
-# and fails early on a missing UID, bad credentials, or an unreachable server.
-log "==> Validating the Nextcloud WebDAV root before changing the mount..."
-if remote_listing="$(rclone lsf --max-depth 1 "${REMOTE_NAME}:" 2>&1)"; then
-    entry_count="$(printf '%s\n' "$remote_listing" | awk 'NF { n++ } END { print n+0 }')"
-    log "    WebDAV root is reachable (${entry_count} immediate entries)."
-else
-    log "Error: cannot list ${REMOTE_NAME}:; the existing mount/service was not changed."
-    log "The DAV path must use the Nextcloud WebDAV UID, which may differ from the login username/email."
-    log "Check the WebDAV URL shown in Nextcloud Settings, then update the remote with:"
-    log "    rclone config update ${REMOTE_NAME} url '<complete WebDAV URL from Nextcloud Settings>'"
-    log "Remote check details: ${remote_listing}"
-    exit 1
+get_remote_url() {
+    rclone config show "$REMOTE_NAME" 2>/dev/null \
+        | awk '/^url[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/, ""); print; exit }'
+}
+
+is_nextcloud_dav_url() {
+    local candidate="$1" uid
+    [[ "$candidate" == https://* || "$candidate" == http://* ]] || return 1
+    [[ "$candidate" == */remote.php/dav/files/* ]] || return 1
+    uid="${candidate#*/remote.php/dav/files/}"
+    uid="${uid%/}"
+    [[ -n "$uid" && "$uid" != */* && "$uid" != *'?'* && "$uid" != *'#'* ]]
+}
+
+probe_remote() {
+    local remote_listing entry_count
+    if remote_listing="$(rclone lsf --max-depth 1 "${REMOTE_NAME}:" 2>&1)"; then
+        entry_count="$(printf '%s\n' "$remote_listing" | awk 'NF { n++ } END { print n+0 }')"
+        log "    WebDAV root is reachable (${entry_count} immediate entries)."
+        return 0
+    fi
+    log "    WebDAV root check failed: ${remote_listing}"
+    return 1
+}
+
+repair_remote_url() {
+    local old_url="$1" suggested_base="$2" entered_base nc_uid new_url
+    echo ""
+    echo "Enter the Nextcloud base URL and WebDAV UID."
+    echo "Use the URL's user ID from Nextcloud Settings > WebDAV; it may differ from the login/email."
+    if [[ -n "$suggested_base" ]]; then
+        read -rp "Nextcloud base URL [${suggested_base}]: " entered_base
+        entered_base="${entered_base:-$suggested_base}"
+    else
+        read -rp "Nextcloud base URL (e.g. https://cloud.example.com): " entered_base
+    fi
+    entered_base="${entered_base%/}"
+    read -rp "Nextcloud WebDAV UID: " nc_uid
+
+    if [[ -z "$entered_base" || -z "$nc_uid" ]]; then
+        log "Error: base URL and WebDAV UID are both required. The mount/service was not changed."
+        return 1
+    fi
+    if [[ "$entered_base" != https://* && "$entered_base" != http://* ]] || [[ "$entered_base" == */remote.php/* ]]; then
+        log "Error: enter only the Nextcloud base URL (scheme and host, plus any install subdirectory)."
+        log "The mount/service was not changed."
+        return 1
+    fi
+    if [[ "$nc_uid" == */* || "$nc_uid" == *'?'* || "$nc_uid" == *'#'* ]]; then
+        log "Error: the WebDAV UID cannot contain URL path separators, '?' or '#'."
+        log "The mount/service was not changed."
+        return 1
+    fi
+
+    new_url="${entered_base}/remote.php/dav/files/${nc_uid}/"
+    log "==> Updating only the WebDAV URL for ${REMOTE_NAME}; saved login credentials are unchanged."
+    if ! rclone config update "$REMOTE_NAME" url "$new_url" --no-output >>"$LOG_FILE" 2>&1; then
+        log "Error: rclone could not update the remote URL. The mount/service was not changed."
+        return 1
+    fi
+
+    if probe_remote; then
+        log "    WebDAV URL verified."
+        return 0
+    fi
+
+    log "Error: the new URL still cannot list the WebDAV root. Restoring the previous URL."
+    if [[ -n "$old_url" ]]; then
+        if rclone config update "$REMOTE_NAME" url "$old_url" --no-output >>"$LOG_FILE" 2>&1; then
+            log "    Previous URL restored. The mount/service was not changed."
+        else
+            log "    WARNING: restoring the previous URL failed; inspect the rclone config before restarting the service."
+        fi
+    fi
+    return 1
+}
+
+# Validate both the standard Nextcloud DAV URL shape and the live remote root
+# before touching the mount or service. Existing remotes keep their saved login
+# credentials; a correction asks only for the base URL and WebDAV UID.
+log "==> Validating the Nextcloud WebDAV URL before changing the mount..."
+current_url="$(get_remote_url)" || current_url=""
+if ! is_nextcloud_dav_url "$current_url"; then
+    log "    Configured URL is not in the standard /remote.php/dav/files/<UID>/ form."
+    suggested_base="${current_url%%/remote.php/*}"
+    [[ "$suggested_base" != "$current_url" ]] || suggested_base=""
+    repair_remote_url "$current_url" "$suggested_base" || exit 1
+elif ! probe_remote; then
+    log "    The saved URL may contain the wrong WebDAV UID, or the server/login may be unreachable."
+    suggested_base="${current_url%%/remote.php/*}"
+    repair_remote_url "$current_url" "$suggested_base" || exit 1
 fi
 
 MOUNT_DIR="${HOME}/rclone/${REMOTE_NAME}"
