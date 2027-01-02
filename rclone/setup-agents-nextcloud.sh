@@ -26,13 +26,14 @@ if ! rclone listremotes 2>/dev/null | grep -qx "${REMOTE_NAME}:"; then
     echo ""
     read -rp "Nextcloud URL (e.g. https://cloud.example.com): " nc_url
     nc_url="${nc_url%/}"
-    read -rp "Nextcloud username: " nc_user
+    read -rp "Nextcloud WebDAV user ID (the UID in the WebDAV URL; may differ from your login/email): " nc_uid
+    read -rp "Nextcloud login username (may be an email): " nc_user
     read -rsp "Nextcloud password (or app password): " nc_password
     echo ""
 
     log "==> Creating rclone remote '${REMOTE_NAME}'..."
     rclone config create "${REMOTE_NAME}" webdav \
-        url "${nc_url}/remote.php/dav/files/${nc_user}/" \
+        url "${nc_url}/remote.php/dav/files/${nc_uid}/" \
         vendor nextcloud \
         user "${nc_user}" \
         pass "${nc_password}" \
@@ -40,6 +41,23 @@ if ! rclone listremotes 2>/dev/null | grep -qx "${REMOTE_NAME}:"; then
     unset nc_password
 fi
 log "==> Using remote: ${REMOTE_NAME}"
+
+# Check the configured DAV path before touching the mount or service. A
+# Nextcloud login name (often an email address) is not always the DAV user ID.
+# Listing the remote root exercises the exact /remote.php/dav/files/<UID>/ URL
+# and fails early on a missing UID, bad credentials, or an unreachable server.
+log "==> Validating the Nextcloud WebDAV root before changing the mount..."
+if remote_listing="$(rclone lsf --max-depth 1 "${REMOTE_NAME}:" 2>&1)"; then
+    entry_count="$(printf '%s\n' "$remote_listing" | awk 'NF { n++ } END { print n+0 }')"
+    log "    WebDAV root is reachable (${entry_count} immediate entries)."
+else
+    log "Error: cannot list ${REMOTE_NAME}:; the existing mount/service was not changed."
+    log "The DAV path must use the Nextcloud WebDAV UID, which may differ from the login username/email."
+    log "Check the WebDAV URL shown in Nextcloud Settings, then update the remote with:"
+    log "    rclone config update ${REMOTE_NAME} url '<complete WebDAV URL from Nextcloud Settings>'"
+    log "Remote check details: ${remote_listing}"
+    exit 1
+fi
 
 MOUNT_DIR="${HOME}/rclone/${REMOTE_NAME}"
 # Must match the container user (node=1000) so the docker bind-mount of this
